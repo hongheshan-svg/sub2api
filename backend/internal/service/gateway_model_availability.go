@@ -69,7 +69,8 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 		// No model specified — cannot decide model_not_found. Caller falls back to 503.
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
-	if strings.TrimSpace(platform) == "" {
+	poolActive := GenericCompositePoolActive(ctx)
+	if !poolActive && strings.TrimSpace(platform) == "" {
 		// Without a platform we cannot scope the lookup; bail out to the
 		// 503 branch rather than make an unscoped scan.
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
@@ -79,11 +80,22 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
 
-	useMixed := platform == PlatformAnthropic || platform == PlatformGemini
-	platforms := []string{platform}
-	if useMixed {
-		// fork：与调度用同一份平台列表，anthropic 还会混入开启混合调度的 kiro 账号。
-		platforms = mixedSchedulingPlatforms(platform)
+	useMixed := false
+	var platforms []string
+	cachePlatform := platform
+	if poolActive {
+		platforms = activeCompositePoolPlatformsForDiagnosis(ctx)
+		if len(platforms) == 0 {
+			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+		}
+		cachePlatform = "pool:" + strings.Join(platforms, ",")
+	} else {
+		useMixed = platform == PlatformAnthropic || platform == PlatformGemini
+		platforms = []string{platform}
+		if useMixed {
+			// fork：与调度用同一份平台列表，anthropic 还会混入开启混合调度的 kiro 账号。
+			platforms = mixedSchedulingPlatforms(platform)
+		}
 	}
 
 	queryGroupID := groupID
@@ -99,41 +111,62 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 		includeGrouped = true
 	}
 
-	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, queryGroupID, platforms, includeGrouped)
-	if err != nil {
-		// Conservative fallback: pretend everything is fine so the caller
-		// returns 503 (we don't want to flip to 404 just because a lookup
-		// hiccup'd).
-		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+	key := modelAvailabilityDiagnosisCacheKey{
+		platform:   cachePlatform,
+		model:      requestedModel,
+		noGroup:    queryGroupID == nil,
+		grouped:    includeGrouped,
+		contextKey: modelAvailabilityDiagnosisContextKey(ctx),
 	}
-
-	diag := ModelAvailabilityDiagnosis{}
-	var earliestRecovery time.Duration
-	// A supporting account with no persisted cooldown is waiting on a runtime
-	// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
-	// the pool-level hint must be omitted rather than inflated by a cooling peer.
-	hasUncooledCandidate := false
-	for i := range accounts {
-		if useMixed && accounts[i].Platform != platform && !isMixedScheduledAccount(&accounts[i]) {
-			continue
+	if queryGroupID != nil {
+		key.groupID = *queryGroupID
+	}
+	return s.modelAvailabilityDiagCache.getOrLoad(key, func() (ModelAvailabilityDiagnosis, bool) {
+		accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, queryGroupID, platforms, includeGrouped)
+		if err != nil {
+			// Conservative fallback: pretend everything is fine so the caller
+			// returns 503 (we don't want to flip to 404 just because a lookup
+			// hiccup'd). Do not cache the failure: the next request retries.
+			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}, false
 		}
-		diag.HasAccountsInPool = true
-		if s.isModelSupportedByAccountWithContext(ctx, &accounts[i], requestedModel) {
-			diag.HasModelSupport = true
-			if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
-				if earliestRecovery == 0 || remaining < earliestRecovery {
-					earliestRecovery = remaining
-				}
+
+		diag := ModelAvailabilityDiagnosis{}
+		var earliestRecovery time.Duration
+		// A supporting account with no persisted cooldown is waiting on a runtime
+		// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
+		// the pool-level hint must be omitted rather than inflated by a cooling peer.
+		hasUncooledCandidate := false
+		for i := range accounts {
+			if useMixed && accounts[i].Platform != platform && !isMixedScheduledAccount(&accounts[i]) {
+				continue
+			}
+			if poolActive && !genericCompositePoolAccountServable(&accounts[i]) {
+				continue
+			}
+			diag.HasAccountsInPool = true
+			supported := false
+			if poolActive {
+				supported = s.gatewaySchedulingModelSupported(ctx, &accounts[i], requestedModel)
 			} else {
-				hasUncooledCandidate = true
+				supported = s.isModelSupportedByAccountWithContext(ctx, &accounts[i], requestedModel)
+			}
+			if supported {
+				diag.HasModelSupport = true
+				if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
+					if earliestRecovery == 0 || remaining < earliestRecovery {
+						earliestRecovery = remaining
+					}
+				} else {
+					hasUncooledCandidate = true
+				}
 			}
 		}
-	}
-	if hasUncooledCandidate {
-		earliestRecovery = 0
-	}
-	diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
-	return diag
+		if hasUncooledCandidate {
+			earliestRecovery = 0
+		}
+		diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
+		return diag, true
+	})
 }
 
 // accountCooldownRemaining reports how long an account stays unschedulable
