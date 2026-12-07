@@ -95,3 +95,41 @@ func checkWhitelists(sql, constraint, column string) []string {
 		out = append(out, rest[:end])
 	}
 }
+
+// TestChannelMonitorProviderMigrationsKeepKiro is the same invariant for the
+// channel-monitor provider CHECK constraints: 239 added kiro, so every later
+// migration that rebuilds them must keep it (upstream's 243, which added
+// ollama_cloud, shipped without kiro and was patched on the fork).
+func TestChannelMonitorProviderMigrationsKeepKiro(t *testing.T) {
+	entries, err := FS.ReadDir(".")
+	require.NoError(t, err)
+
+	constraints := []string{
+		"channel_monitors_provider_check",
+		"channel_monitor_request_templates_provider_check",
+	}
+
+	checked := 0
+	for _, e := range entries {
+		name := e.Name()
+		// Rebuilds before 239 predate kiro as a monitor provider.
+		if !strings.HasSuffix(name, ".sql") || name < "239_" {
+			continue
+		}
+		content, err := FS.ReadFile(name)
+		require.NoError(t, err)
+		sql := strings.Join(strings.Fields(string(content)), " ")
+
+		for _, c := range constraints {
+			for _, list := range checkWhitelists(sql, c, "provider") {
+				checked++
+				require.Containsf(t, list, "'kiro'",
+					"%s rebuilds %s but drops the fork-only kiro provider (whitelist: %s); "+
+						"deployments holding provider='kiro' monitors fail ADD CONSTRAINT and crash-loop",
+					name, c, list)
+			}
+		}
+	}
+
+	require.NotZero(t, checked, "no channel-monitor provider CHECK whitelists were inspected — the scan pattern no longer matches")
+}

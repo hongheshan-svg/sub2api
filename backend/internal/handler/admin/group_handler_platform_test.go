@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 回归分组平台枚举:kimi/zhipu/deepseek/minimax/opencode_go/kiro 必须能通过
+// 回归分组平台枚举:kimi/zhipu/deepseek/minimax/opencode_go/ollama_cloud/kiro 必须能通过
 // Create/Update 的 binding 校验（历史 bug:调度/路由链路已支持这些平台,但 oneof
 // 白名单漏加,导致平台分组无法创建、账号"无可用分组"；kiro 同理:C1 发现 oneof
 // 白名单漏加 kiro,导致 Kiro 分组完全无法创建,整个 Kiro 平台不可达）;非法值
@@ -31,7 +31,7 @@ func TestGroupPlatformBinding_AllowedPlatforms(t *testing.T) {
 		"anthropic", "openai", "gemini", "antigravity", "grok",
 		"kimi", "zhipu", "deepseek", "minimax", "opencode_go", "composite", "kiro",
 		"typesafe",
-		"command_code", "cline",
+		"command_code", "cline", "ollama_cloud",
 	}
 	for _, platform := range allowed {
 		t.Run("create_"+platform, func(t *testing.T) {
@@ -76,7 +76,7 @@ func TestGroupPlatformBinding_RejectsInvalidPlatforms(t *testing.T) {
 }
 
 func TestCompositeRouteTargetPlatform_AllowsConcreteProviders(t *testing.T) {
-	for _, platform := range []string{"kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline"} {
+	for _, platform := range []string{"kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline", "ollama_cloud"} {
 		var req CompositeRouteRequest
 		body := fmt.Sprintf(`{"public_model":"m","target_platform":%q}`, platform)
 		require.NoError(t, bindGroupPlatformJSON(t, &req, body))
