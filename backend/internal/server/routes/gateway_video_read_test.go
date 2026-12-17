@@ -756,7 +756,7 @@ func newVideoRouteHarness(t *testing.T, bridgeEnabled bool, groupPlatform string
 
 	handlers := &handler.Handlers{
 		Gateway: handler.NewGatewayHandler(
-			genericGateway, openAIGateway, nil, nil, nil,
+			genericGateway, openAIGateway, nil, nil, nil, nil,
 			concurrencyService, billingCache, nil, apiKeyService, nil, nil, opt.moderationSvc, nil,
 			cfg, nil,
 		),
