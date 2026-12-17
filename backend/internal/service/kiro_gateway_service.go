@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
 	"github.com/gin-gonic/gin"
 )
@@ -281,7 +282,29 @@ func (s *KiroGatewayService) forwardUpstream(ctx context.Context, c *gin.Context
 		lastErr   error
 	)
 
+	// 非流式请求在客户端断开后继续等上游跑完并计费（handler 通过
+	// WithNonStreamDisconnectDrain 开启，上限 gateway.non_stream_client_disconnect_timeout）。
+	// Kiro 用自己的 http.Client，不经过公用 HTTPUpstream，所以除了解绑还要在这里自己
+	// 安装断开后的计时，否则上限不生效。计时覆盖整次转发（含换端点）和响应体读取；
+	// 单次请求另受 kiroUpstreamTimeout 约束。
+	clientGone := func() bool { return false }
+	if !inbound.Stream {
+		if drain := NonStreamDisconnectDrainFromContext(ctx); drain != nil {
+			clientCtx := ctx
+			clientGone = func() bool { return clientCtx.Err() != nil }
+			detachedCtx, _ := detachStreamUpstreamContext(clientCtx, false)
+			attemptCtx, releaseAttempt := pkghttputil.NewUpstreamAttemptContext(detachedCtx, drain.Timeout)
+			defer releaseAttempt()
+			ctx = attemptCtx
+		}
+	}
+
 	for i := 0; i < len(endpoints); i++ {
+		// 客户端已断开且上一次尝试失败：没有可计费的结果，也没有人等响应，
+		// 不再换端点 / 刷新后重发（重发只会白白消耗上游额度）。
+		if lastErr != nil && clientGone() {
+			return nil, fmt.Errorf("kiro: client disconnected, not retrying: %w", lastErr)
+		}
 		ep := endpoints[i]
 		hasMore := i < len(endpoints)-1
 
