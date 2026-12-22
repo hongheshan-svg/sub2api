@@ -73,6 +73,21 @@ func claude55BedrockGeoPrefix(modelID, region string) string {
 	}
 }
 
+// claude56BedrockGeoPrefix 返回 Opus 5.6 / Sonnet 5.6 在给定源区域可用的跨区域推理前缀。
+// 它们默认映射到 global 配置文件；只有显式填写了地区前缀 ID 时才会走到这里。
+// 地区配置文件只有 us（及 GovCloud），其余区域改走 Global，避免改写成不存在的
+// eu. / apac. 等前缀。
+func claude56BedrockGeoPrefix(region string) string {
+	switch {
+	case strings.HasPrefix(region, "us-gov"):
+		return "us-gov"
+	case strings.HasPrefix(region, "us-"):
+		return "us"
+	default:
+		return "global"
+	}
+}
+
 // fableBedrockGeoPrefix 返回 Fable 5 / 5.1 / 5.2 与 Mythos 5.2 在给定源区域可用的
 // 跨区域推理前缀。它们在 bedrock-runtime 上没有 In-Region 部署，Geo 配置只有 us
 // （美国、加拿大源区域；Fable 5 之外的另有 GovCloud），其余商业区域只能走 Global。
@@ -100,6 +115,8 @@ func AdjustBedrockModelRegionPrefix(modelID, region string) string {
 	// also count as signed-thinking models, but have no eu/jp/au geo profiles.
 	case isBedrockFable5(modelID):
 		targetPrefix = fableBedrockGeoPrefix(region)
+	case claude.Claude56ModelID(modelID) != "":
+		targetPrefix = claude56BedrockGeoPrefix(region)
 	case isClaude55SignedThinkingModel(modelID):
 		targetPrefix = claude55BedrockGeoPrefix(modelID, region)
 	default:
@@ -169,17 +186,34 @@ func isLikelyBedrockModelID(modelID string) bool {
 	return isRegionalBedrockModelID(lower)
 }
 
+func isBedrockGlobalFixedClaudeProfile(modelID string) bool {
+	switch modelID {
+	case "global.anthropic.claude-sonnet-5-5",
+		"global.anthropic.claude-opus-5-6",
+		"global.anthropic.claude-sonnet-5-6":
+		return true
+	default:
+		return false
+	}
+}
+
 func normalizeBedrockModelID(modelID string) (normalized string, shouldAdjustRegion bool, ok bool) {
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		return "", false, false
 	}
 	if mapped, exists := domain.DefaultBedrockModelMapping[modelID]; exists {
+		// Claude 5.6 defaults to Global inference profiles (regional profiles are
+		// US/GovCloud-only). A caller's AWS region selects the endpoint, but must
+		// not rewrite a global profile ID to a regional one that may not exist.
+		if isBedrockGlobalFixedClaudeProfile(mapped) {
+			return mapped, false, true
+		}
 		return mapped, true, true
 	}
-	// An explicitly configured global profile for a 5.5 or Fable model is kept as
-	// chosen rather than rewritten to the account region's geography profile.
-	if strings.HasPrefix(modelID, "global.") && (isClaude55SignedThinkingModel(modelID) || isBedrockFable5(modelID)) {
+	// An explicitly configured global profile for a 5.5, 5.6 or Fable model is kept
+	// as chosen rather than rewritten to the account region's geography profile.
+	if isBedrockGlobalFixedClaudeProfile(modelID) || (strings.HasPrefix(modelID, "global.") && (isClaude55SignedThinkingModel(modelID) || isBedrockFable5(modelID))) {
 		return modelID, false, true
 	}
 	if isRegionalBedrockModelID(modelID) {
@@ -234,7 +268,7 @@ func BuildBedrockURL(region, modelID string, stream bool) string {
 // PrepareBedrockRequestBody 处理请求体以适配 Bedrock API
 //  1. 注入 anthropic_version
 //  2. 注入 anthropic_beta（从客户端 anthropic-beta 头解析）
-//  3. 移除 Bedrock 不支持的字段（model, stream, output_format）；Sonnet 5.5 保留 output_config.effort
+//  3. 移除 Bedrock 不支持的字段（model, stream, output_format）；Sonnet 5.5 / Claude 5.6 保留 output_config.effort
 //  4. 移除工具定义中的 custom 字段（Claude Code 会发送 custom: {defer_loading: true}）
 //  5. 清理 cache_control 中 Bedrock 不支持的字段（scope, ttl）
 //  6. 修复 thinking 字段兼容性（Opus 4.7 仅支持 adaptive，enabled 需要 budget_tokens）
@@ -293,12 +327,12 @@ func PrepareBedrockRequestBodyWithTokens(body []byte, modelID string, betaTokens
 	// 参考 litellm: _convert_output_format_to_inline_schema()
 	body = convertOutputFormatToInlineSchema(body)
 
-	// InvokeModel accepts output_config.effort for the 5.5 models (Opus 5.5
+	// InvokeModel accepts output_config.effort for the 5.5 and 5.6 models (Opus 5.5
 	// cannot disable thinking, so effort is its only control). Keep just that
 	// field; output_config.format has already been inlined above, and older
 	// models retain the existing output_config stripping behavior.
-	if isClaude55SignedThinkingModel(modelID) {
-		if effort := gjson.GetBytes(body, "output_config.effort"); effort.Exists() {
+	if isClaude55SignedThinkingModel(modelID) || claude.Claude56ModelID(modelID) != "" {
+		if effort := gjson.GetBytes(body, "output_config.effort"); effort.Exists() && effort.Type != gjson.Null {
 			body, err = sjson.SetRawBytes(body, "output_config", []byte(`{"effort":`+effort.Raw+`}`))
 		} else {
 			body, err = deleteJSONPathIfPresent(body, "output_config")
@@ -839,6 +873,7 @@ const defaultThinkingBudgetTokens = 10000
 //   - Sonnet 5.5: enabled 改为 adaptive；disabled 改为 between_tools
 //   - Opus 5.5: enabled 改为 adaptive；disabled 删除（thinking 不能关闭）
 //   - Haiku 5.5: enabled 改为 adaptive（disabled 保留）
+//   - Claude 5.6 (Opus/Sonnet): enabled 改为 adaptive 并移除 budget_tokens（不把 disabled 转为 between_tools）
 //   - Fable 5: 仅使用 always-on adaptive thinking，不支持手动 budget_tokens
 //   - Opus 4.7+: 仅支持 "adaptive"，将 "enabled" 转换为 "adaptive" 并移除 budget_tokens
 //   - 其他模型: "enabled" 必须带 budget_tokens，缺失时补充默认值
@@ -863,8 +898,12 @@ func sanitizeBedrockThinking(body []byte, modelID string) []byte {
 		return body
 	}
 
-	if claude.IsSonnet55(modelID) {
-		return adaptThinkingToClaude55(body, modelID)
+	if claude.IsSonnet55(modelID) || claude.Claude56ModelID(modelID) != "" {
+		body = adaptThinkingToClaude55(body, modelID)
+		if claude.Claude56ModelID(modelID) != "" && gjson.GetBytes(body, "thinking.budget_tokens").Exists() {
+			body, _ = sjson.DeleteBytes(body, "thinking.budget_tokens")
+		}
+		return body
 	}
 
 	if claude.IsOpus55(modelID) {
