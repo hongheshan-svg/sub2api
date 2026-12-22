@@ -140,6 +140,8 @@ func TestDefaultBedrockModelMapping_ContainsNewClaudeModels(t *testing.T) {
 		"claude-sonnet-5-5": "us.anthropic.claude-sonnet-5-5",
 		"claude-opus-5-5":   "us.anthropic.claude-opus-5-5",
 		"claude-haiku-5-5":  "us.anthropic.claude-haiku-5-5",
+		"claude-opus-5-6":   "global.anthropic.claude-opus-5-6",
+		"claude-sonnet-5-6": "global.anthropic.claude-sonnet-5-6",
 	}
 	for from, want := range cases {
 		got, ok := DefaultBedrockModelMapping[from]
