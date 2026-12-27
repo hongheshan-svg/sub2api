@@ -75,7 +75,7 @@ func (s *GatewayService) shouldFailoverUpstreamError(statusCode int) bool {
 // cache rather than the account snapshot. Never refresh or persist credentials
 // here: an unchanged token must retain the normal 401 policy.
 func (s *GatewayService) rotatedClaudeAccessToken(ctx context.Context, account *Account, rejectedToken string) string {
-	if account == nil || account.Platform != PlatformAnthropic || account.Type != AccountTypeOAuth ||
+	if account == nil || account.Platform != PlatformAnthropic || !account.IsOAuth() ||
 		s.accountRepo == nil || rejectedToken == "" || ctx.Err() != nil {
 		return ""
 	}
@@ -84,7 +84,7 @@ func (s *GatewayService) rotatedClaudeAccessToken(ctx context.Context, account *
 		slog.Warn("claude_oauth_401_reload_failed", "account_id", account.ID, "error", err)
 		return ""
 	}
-	if latest == nil || latest.Platform != PlatformAnthropic || latest.Type != AccountTypeOAuth ||
+	if latest == nil || latest.Platform != PlatformAnthropic || !latest.IsOAuth() ||
 		latest.Status != StatusActive || !latest.Schedulable {
 		return ""
 	}
@@ -168,7 +168,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 	if account != nil && account.Platform == PlatformAnthropic {
 		if err := validateClaude55Request(parsed.Body.Bytes(), validationModel); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": gin.H{"type": "invalid_request_error", "message": err.Error()}})
+			MarkResponseCommitted(c)
+			writeGatewayErrorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return nil, err
 		}
 	}
@@ -450,6 +451,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	lastWireBody := body
 	retryStart := time.Now()
 	retriedRotatedToken := false
+	checkedRotatedToken := false
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		// 构建上游请求（每次重试需要重新构建，因为请求体需要重新读取）
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
@@ -474,6 +476,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken &&
 			attempt < maxRetryAttempts && time.Since(retryStart) < maxRetryElapsed {
+			checkedRotatedToken = true
 			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
 				_ = resp.Body.Close()
 				token = rotatedToken
@@ -802,7 +805,15 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		logger.LegacyPrintf("service.gateway", "[Forward] Upstream error (failover): Account=%d(%s) Status=%d RequestID=%s Body=%s",
 			account.ID, account.Name, resp.StatusCode, resp.Header.Get("x-request-id"), truncateString(string(respBody), 1000))
 
-		s.handleFailoverSideEffects(ctx, resp, account, reqModel)
+		// If the in-loop rotated-token retry was skipped (e.g. retry budget elapsed),
+		// check once before applying failover side effects so a 401 from a superseded
+		// token never disables or cools down the freshly-refreshed healthy account.
+		skipFailoverSideEffects := resp.StatusCode == http.StatusUnauthorized &&
+			!retriedRotatedToken && !checkedRotatedToken &&
+			s.rotatedClaudeAccessToken(ctx, account, token) != ""
+		if !skipFailoverSideEffects {
+			s.handleFailoverSideEffects(ctx, resp, account, reqModel)
+		}
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID:            opsUpstreamProxyID(account),
 			ProxyName:          opsUpstreamProxyName(account),
